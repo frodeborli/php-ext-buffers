@@ -11,7 +11,11 @@
  *
  * Version history: 1 = first version; 2 = buffers_convert(), buffers_declare_virtual_props(); 3 = arithmetic (buffers_dtype_promote(),
  * backends) instead of the operator hook, TensorAggregate, buffers_dtype_count(), buffers_max_ndim(), and buffers_tensor_info with
- * pointers to the shape and strides instead of arrays of BUFFERS_MAX_NDIM.
+ * pointers to the shape and strides instead of arrays of BUFFERS_MAX_NDIM; 4 = host access to device buffers
+ * (buffers_register_host_access() and three functions after it, buffers_buffer_info's host_copy fields).
+ * The API only grows: a version keeps every function and meaning of the earlier ones, and structs get fields at their end only. An
+ * extension built for version n runs with n or later (check buffers_api_version() >= BUFFERS_API_VERSION); one that uses a function of a
+ * later version than it requires looks it up at run time (DL_FETCH_SYMBOL), so that it still loads with the earlier version.
  */
 #ifndef PHP_BUFFERS_API_H
 #define PHP_BUFFERS_API_H
@@ -19,7 +23,7 @@
 #include "php.h"
 #include "dlpack.h"
 
-#define BUFFERS_API_VERSION 3
+#define BUFFERS_API_VERSION 4
 
 #if defined(BUFFERS_BUILDING) && defined(__GNUC__)
 # define BUFFERS_API __attribute__((visibility("default")))
@@ -165,6 +169,10 @@ typedef struct {
 	zend_object *device;     /* borrowed; NULL means the CPU */
 	int device_type;         /* DLPack device type and id; -1 for FileDevice, -2 for a device that has no DLPack type */
 	int device_id;
+	/* API 4 (zero them before the call: version 3 leaves them as they are) */
+	bool has_host_copy;      /* a host copy exists (made by a host read of a buffer that is not host accessible) */
+	bool host_copy_dirty;    /* host code wrote it since it was made or last uploaded: the owner uploads it before using the device memory */
+	uint8_t *host_copy;      /* its memory (length bytes) */
 } buffers_buffer_info;
 
 /* A Buffer made by Buffer::fromFile() over a mapped file: its absolute path, and where its byte 0 is in the file (true), so a consumer can refer to the bytes
@@ -203,6 +211,22 @@ BUFFERS_API zend_result buffers_buffer_set_ready_callback(zend_object *buffer, b
 BUFFERS_API void buffers_buffer_set_pending(zend_object *buffer, bool pending);
 /* Runs the callback if the buffer is pending. For consumers that read the memory directly. */
 BUFFERS_API zend_result buffers_buffer_ensure_ready(zend_object *buffer);
+
+/* Host access (API 4). Host code (element reads and writes, toArray(), toString(), streams, DataView, convert(), Tensor::to() of the CPU)
+ * reads a buffer that is not host accessible through a host copy: the extension that owns the device class gives one, made on the first
+ * such read and kept, so repeated reads do not copy again. Host writes go to the copy and mark it dirty. The owner:
+ *  - uploads a dirty copy before it uses the device memory (buffers_buffer_get_info(): has_host_copy, host_copy_dirty, host_copy), then
+ *    calls buffers_buffer_host_copy_uploaded();
+ *  - calls buffers_buffer_invalidate_host_copy() when it writes the device memory (the copy is freed; the next host read makes another).
+ * A buffer of a device class without a host-access function is not readable from the host, as before (the "not host accessible" error).
+ * The function is called from the PHP code that reads, on its fiber's stack: it may suspend that fiber while the copy is made (the event
+ * loop runs meanwhile); the readiness hook (if pending) has run before it. It fills *data with length bytes of host memory and *dtor with
+ * how to free it, or throws and returns FAILURE. */
+typedef zend_result (*buffers_host_copy_fn)(zend_object *buffer, void **data, void (**dtor)(void *data));
+BUFFERS_API zend_result buffers_register_host_access(zend_class_entry *device_ce, buffers_host_copy_fn fn);   /* FAILURE: registered already, or full */
+BUFFERS_API void buffers_buffer_invalidate_host_copy(zend_object *buffer);
+BUFFERS_API void buffers_buffer_host_copy_uploaded(zend_object *buffer);   /* the owner wrote the dirty copy's contents into the device memory */
+BUFFERS_API uint64_t buffers_buffer_host_copies(zend_object *buffer);     /* how many host copies were made of it */
 
 /* ---- views ----------------------------------------------------------------------------- */
 

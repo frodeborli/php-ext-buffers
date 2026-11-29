@@ -21,7 +21,7 @@
 
 extern zend_module_entry buffers_module_entry;
 #define phpext_buffers_ptr &buffers_module_entry
-#define PHP_BUFFERS_VERSION "0.2.0-beta1"
+#define PHP_BUFFERS_VERSION "0.2.0-beta2"
 
 #if defined(ZTS) && defined(COMPILE_DL_BUFFERS)
 ZEND_TSRMLS_CACHE_EXTERN()
@@ -124,6 +124,12 @@ typedef struct {
 	int32_t dev_type, dev_id;
 	bool writable, host, pending, inited;
 	bool slow;                           /* element access needs a check: !host || ready != NULL */
+	/* API 4: the host copy of a buffer that is not host accessible, made by its device's host-access function on the first host read
+	 * (buffers_register_host_access()); freed when the owner writes the device memory (buffers_buffer_invalidate_host_copy()) */
+	bool hc_dirty;                       /* written by host code since it was made or last uploaded */
+	uint8_t *hc;
+	void (*hc_dtor)(void *data);
+	uint64_t hc_copies;                  /* host copies made (buffers_buffer_host_copies()) */
 	zend_object std;
 } buf_buffer;
 
@@ -297,6 +303,10 @@ void buf_dtype_to_zval(int dt, zval *rv);
 /* buffer.c */
 void buf_buffer_minit(void);
 zend_result buf_buffer_make_ready(buf_buffer *b);   /* runs the readiness hook if pending */
+/* API 4: the host address of byte 0 of b for host code (b ready): b->base if host accessible, else its host copy, made once by its device's
+ * host-access function; write: the copy becomes dirty. 1: *base set; 0: b has no host access (nothing thrown: the caller says why);
+ * -1: thrown */
+int buf_buffer_host_base(buf_buffer *b, bool write, uint8_t **base);
 zend_object *buf_buffer_new_host(uint64_t bytes);
 /* the same without zeroing: for callers that overwrite every byte */
 zend_object *buf_buffer_new_host_uninit(uint64_t bytes);
@@ -315,6 +325,9 @@ zend_object *buf_view_make(zend_object *buf, int dt, int ndim, const int64_t *sh
 void buf_buffer_view_impl(zend_object *buf, INTERNAL_FUNCTION_PARAMETERS);
 /* before touching the elements of a view: host accessible memory that is ready; false after throwing */
 bool buf_view_check_access(const buf_view *v);
+/* API 4: v as host code reads it: v itself (host memory, made ready), or *shadow, a copy of v that addresses its buffer's host copy
+ * (buf_buffer_host_base()); write: the host copy becomes dirty. NULL after throwing (no host access: the "not host accessible" error) */
+const buf_view *buf_view_host(const buf_view *v, bool write, buf_view *shadow);
 void buf_view_strides_elements(const buf_view *v, int64_t *out);
 /* byte range of the buffer that the view touches: from *first, *len bytes (0 for an empty view) */
 void buf_view_extent(const buf_view *v, uint64_t *first, uint64_t *len);

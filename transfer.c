@@ -43,6 +43,8 @@ static zend_object *to_host(zend_object *vo)
 	if (b->host) {
 		if (UNEXPECTED(b->pending) && buf_buffer_make_ready(b) == FAILURE) return NULL;
 		return buf_view_copy_host(v, v->data);
+	} else if (b->hc) {   /* (API 4) a device buffer's host copy: no download, and host writes not uploaded yet are in it */
+		return buf_view_copy_host(v, b->hc + (v->data - b->base));
 	} else {   /* an unmapped file: read the bytes the view touches, copy from there */
 		uint64_t first, len;
 		uint8_t *tmp;
@@ -80,13 +82,21 @@ zend_object *buf_view_to(zend_object *vo, zend_object *device)
 		return NULL;
 	}
 	target_cpu = device == buffers_cpu_device() || ttype == kDLCPU;
-	if (target_cpu && (b->host || b->file != -1)) {
+	if (target_cpu && (b->host || b->file != -1 || b->hc)) {
 		return to_host(vo);
 	}
 	res = transfer_find(device, device, vo, &found);   /* the extension that owns the target ... */
 	if (found) return res;
 	res = transfer_find(src_dev, device, vo, &found);  /* ... or the one that owns the source (device to host) */
 	if (found) return res;
+	if (target_cpu && b->dev_type != BUF_DEV_FILE) {   /* (API 4) no transfer, but the device gives a host copy */
+		uint8_t *base;
+
+		switch (buf_buffer_host_base(b, false, &base)) {
+		case -1: return NULL;
+		case 1: return to_host(vo);
+		}
+	}
 	n = target_cpu ? buf_device_name(b->dev_type, b->dev_id) : buf_device_name(ttype, tid);
 	zend_throw_error(NULL, "no backend for device '%s'", ZSTR_VAL(n));
 	zend_string_release(n);
@@ -122,7 +132,7 @@ PHP_METHOD(Buffers_Tensor, convert)
 {
 	zend_object *dto;
 	HashTable *axes_ht = NULL;
-	buf_view *v = buf_view_from(Z_OBJ_P(ZEND_THIS));
+	buf_view *v = buf_view_from(Z_OBJ_P(ZEND_THIS)), sh;
 	buf_buffer *b = buf_buffer_from(v->buf);
 	const buf_dtype_info *si = &buf_dtypes[v->dt];
 	int ddt, nd = v->ndim, axes[BUF_MAX_NDIM];
@@ -138,9 +148,19 @@ PHP_METHOD(Buffers_Tensor, convert)
 	ZEND_PARSE_PARAMETERS_END();
 	ddt = buffers_dtype_from_object(dto);
 	if (ddt < 0) { zend_argument_type_error(1, "must be a DType"); RETURN_THROWS(); }
-	if (!b->host) { zend_throw_error(NULL, "convert(): the memory is not host accessible; transfer to the host first with to()"); RETURN_THROWS(); }
 	if (si->size == 0 || buf_dtypes[ddt].size == 0) { zend_throw_error(NULL, "convert(): packed dtypes are not supported (use a graph cast())"); RETURN_THROWS(); }
-	if (UNEXPECTED(b->pending) && buf_buffer_make_ready(b) == FAILURE) RETURN_THROWS();
+	{   /* (API 4: a device tensor through its host copy) */
+		uint8_t *hb;
+		int r = b->dev_type == BUF_DEV_FILE && !b->host ? 0 : buf_buffer_host_base(b, false, &hb);
+
+		if (r < 0) RETURN_THROWS();
+		if (r == 0) { zend_throw_error(NULL, "convert(): the memory is not host accessible; transfer to the host first with to()"); RETURN_THROWS(); }
+		if (!b->host) {
+			sh = *v;
+			sh.data = hb + (v->data - b->base);
+			v = &sh;
+		}
+	}
 	for (int i = 0; i < nd; i++) axes[i] = i;
 	if (axes_ht) {
 		zval *z;

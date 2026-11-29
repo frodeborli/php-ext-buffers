@@ -102,6 +102,24 @@ PHP_METHOD(Buffers_DataView, __construct)
 	d->len = (uint64_t)len;
 }
 
+/* the host address of byte `at` of b (API 4: a device buffer's host copy, made once); NULL after throwing */
+static uint8_t *dv_base(buf_buffer *b, bool write, uint64_t at)
+{
+	uint8_t *base;
+
+	switch (b->dev_type == BUF_DEV_FILE && !b->host ? 0 : buf_buffer_host_base(b, write, &base)) {
+	case -1: return NULL;
+	case 0: {
+		zend_string *n = buf_device_name(b->dev_type, b->dev_id);
+
+		zend_throw_error(NULL, "Cannot access the bytes of a buffer on device %s: its memory is not host accessible", ZSTR_VAL(n));
+		zend_string_release(n);
+		return NULL;
+	}
+	}
+	return base + at;
+}
+
 /* the address of `size` bytes at `offset` of the view, checked; NULL after throwing */
 static uint8_t *dv_at(buf_dataview *d, zend_long offset, int size, bool write)
 {
@@ -124,17 +142,7 @@ static uint8_t *dv_at(buf_dataview *d, zend_long offset, int size, bool write)
 		zend_throw_error(NULL, "Cannot write to a read-only Buffer");
 		return NULL;
 	}
-	if (UNEXPECTED(!b->host)) {
-		zend_string *n = buf_device_name(b->dev_type, b->dev_id);
-
-		zend_throw_error(NULL, "Cannot access the bytes of a buffer on device %s: its memory is not host accessible", ZSTR_VAL(n));
-		zend_string_release(n);
-		return NULL;
-	}
-	if (UNEXPECTED(b->pending) && buf_buffer_make_ready(b) == FAILURE) {
-		return NULL;
-	}
-	return b->base + d->off + (uint64_t)offset;
+	return dv_base(b, write, d->off + (uint64_t)offset);
 }
 
 #ifdef WORDS_BIGENDIAN
@@ -261,17 +269,7 @@ static uint8_t *dv_span(buf_dataview *d, zend_long offset, uint32_t offset_arg, 
 		zend_throw_error(NULL, "Cannot write to a read-only Buffer");
 		return NULL;
 	}
-	if (UNEXPECTED(!b->host)) {
-		zend_string *n = buf_device_name(b->dev_type, b->dev_id);
-
-		zend_throw_error(NULL, "Cannot access the bytes of a buffer on device %s: its memory is not host accessible", ZSTR_VAL(n));
-		zend_string_release(n);
-		return NULL;
-	}
-	if (UNEXPECTED(b->pending) && buf_buffer_make_ready(b) == FAILURE) {
-		return NULL;
-	}
-	return b->base + d->off + (uint64_t)offset;
+	return dv_base(b, write, d->off + (uint64_t)offset);
 }
 
 PHP_METHOD(Buffers_DataView, getBytes)
@@ -389,19 +387,15 @@ static zend_never_inline void dva_bad_write(buf_dva *a, zval *off, zval *val)
 	}
 }
 
-/* the checks of a slow buffer (not host accessible, or a readiness hook); false after throwing */
-static zend_never_inline bool dva_check(buf_dva *a)
+/* the host address of byte 0 of a slow accessor (not host accessible, or a readiness hook): a->data, or the same byte of its buffer's
+ * host copy (API 4); NULL after throwing */
+static zend_never_inline uint8_t *dva_host(buf_dva *a, bool write)
 {
 	buf_buffer *b = buf_buffer_from(a->buf);
 
-	if (!b->host) {
-		zend_string *n = buf_device_name(b->dev_type, b->dev_id);
-
-		zend_throw_error(NULL, "Cannot access the bytes of a buffer on device %s: its memory is not host accessible", ZSTR_VAL(n));
-		zend_string_release(n);
-		return false;
-	}
-	return !b->pending || buf_buffer_make_ready(b) == SUCCESS;
+	if (b->host) return !b->pending || buf_buffer_make_ready(b) == SUCCESS ? a->data : NULL;
+	uint8_t *p = dv_base(b, write, 0);
+	return p ? p + (a->data - b->base) : NULL;
 }
 
 /* value conversions of Tensor element writes: integers take an int (or a float, truncated), floats an int or a float */
@@ -442,8 +436,9 @@ static zval *dva_read_##ID(zend_object *o, zval *off, int type, zval *rv) \
 	if (UNEXPECTED(!off || Z_TYPE_P(off) != IS_LONG)) return dva_bad_offset(off, type, rv); \
 	i = (zend_ulong)Z_LVAL_P(off); \
 	if (UNEXPECTED(i >= a->n)) return dva_out_of_range(a, Z_LVAL_P(off), type, rv); \
-	if (UNEXPECTED(a->slow) && !dva_check(a)) return NULL; \
-	dva_ld_##ID(a->data + i, rv); \
+	uint8_t *p = a->data; \
+	if (UNEXPECTED(a->slow) && !(p = dva_host(a, false))) return NULL; \
+	dva_ld_##ID(p + i, rv); \
 	return rv; \
 } \
 static void dva_write_##ID(zend_object *o, zval *off, zval *val) \
@@ -454,8 +449,9 @@ static void dva_write_##ID(zend_object *o, zval *off, zval *val) \
 	i = (zend_ulong)Z_LVAL_P(off); \
 	ZVAL_DEREF(val); \
 	if (UNEXPECTED(i >= a->n || !a->writable)) { dva_bad_write(a, off, val); return; } \
-	if (UNEXPECTED(a->slow) && !dva_check(a)) return; \
-	if (UNEXPECTED(!dva_st_##ID(a->data + i, val))) dva_bad_write(a, off, val); \
+	uint8_t *p = a->data; \
+	if (UNEXPECTED(a->slow) && !(p = dva_host(a, true))) return; \
+	if (UNEXPECTED(!dva_st_##ID(p + i, val))) dva_bad_write(a, off, val); \
 }
 DVA_TYPES(X)
 #undef X

@@ -562,7 +562,8 @@ A device has a `name`, an `id` and a general `hostAccessible` capability (proper
 lives; `$buffer->isHostAccessible()` is authoritative for the buffer itself. A `Buffer` made by the constructor or `fromString()` is on
 `CpuDevice::get()`. Memory of other devices comes through the C API (DLPack import: any device, as a `ForeignDevice` with the name
 `cuda:0` and so on; host-accessible only for the DLPack host kinds CUDA-host, ROCm-host and CUDA-managed). Reading, writing or
-iterating the elements of memory that is not host accessible throws `Error`; making sub-views and reading properties work.
+iterating the elements of memory that is not host accessible works through a **host copy** when the extension that owns the device gives
+one (see Host access); otherwise it throws `Error`. Making sub-views and reading properties work either way.
 
 **`Buffer::fromFile($path, $offset = 0, $length = null, $map = true, $writable = false)`** gives a buffer on `FileDevice::get()` over a byte range of a
 file (read-only unless `$writable`) (the range is checked against the file size when the file is opened; `ValueError` if it does not fit).
@@ -731,7 +732,7 @@ and `buffers_device_dlpack()`).
 
 ## C API
 
-`php_buffers_api.h` (installed to `ext/buffers/`, `BUFFERS_API_VERSION` 3, `buffers_api_version()` at run time) is the
+`php_buffers_api.h` (installed to `ext/buffers/`, `BUFFERS_API_VERSION` 4, `buffers_api_version()` at run time) is the
 only thing another extension needs; it never sees the layout of buffers or tensors. The symbols are exported from
 `buffers.so` (also in the release binaries, which hide everything else), so load order matters:
 declare `ZEND_MOD_REQUIRED("buffers")`. `tests/api-consumer/` is a complete small extension that uses nothing else
@@ -771,6 +772,20 @@ they can compute the operation on these operands (their devices, dtypes, layouts
 host memory. A backend must produce exactly the results the rules define (`+ - * /` and integer operations bit for bit,
 `**` within its bound) and passes the same conformance tests; it may only be faster. Without a capable backend, operands
 on another device are an `Error`.
+
+### Host access
+
+An extension that owns a device class can register a host-access function (`buffers_register_host_access()`, API 4). Then the
+host code of ext-buffers (element reads and writes, iteration, `toArray()`, `value`, `copy()`, `convert()`, `toString()`, `writeTo()`,
+`readFrom()`, `DataView` and its accessors, GD images, and `to(CpuDevice::get())` when the extension registers no transfer) reads a
+buffer of that device through a host copy: the function makes it on the first such read (it may suspend the calling fiber
+meanwhile), and the buffer keeps it, so later reads do not copy again. `isHostAccessible()` stays false: the buffer's own memory is
+still on the device. Writes from PHP go to the copy and mark it dirty; the owner uploads a dirty copy before it next uses the device
+memory (`buffers_buffer_get_info()`: `has_host_copy`, `host_copy_dirty`, `host_copy`; then `buffers_buffer_host_copy_uploaded()`).
+When the owner writes the device memory it calls `buffers_buffer_invalidate_host_copy()`: the copy is freed, and the next host
+read makes a new one. `buffers_buffer_host_copies()` counts the copies made of a buffer. Arithmetic on such a buffer still needs a
+backend, `var_dump()` shows the copy only if one exists (it never downloads), and DLPack export gives the device memory. A
+function that fails throws; nothing is kept, and the next read tries again.
 
 ### Readiness
 

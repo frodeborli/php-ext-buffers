@@ -513,20 +513,40 @@ bool buf_view_check_access(const buf_view *v)
 	return buf_buffer_make_ready(b) == SUCCESS;
 }
 
+const buf_view *buf_view_host(const buf_view *v, bool write, buf_view *shadow)
+{
+	buf_buffer *b = buf_buffer_from(v->buf);
+	uint8_t *base;
+
+	switch (buf_buffer_host_base(b, write, &base)) {
+	case -1: return NULL;
+	case 0: view_not_accessible(b); return NULL;
+	}
+	if (EXPECTED(b->host)) return v;
+	*shadow = *v;   /* (the same view over the host copy: the fast handlers read it as they read host memory; v itself keeps its address) */
+	shadow->data = base + (v->data - b->base);
+	return shadow;
+}
+
+/* a 1-d view is read or written here (an element); a view of more axes gives a sub-view, which checks itself when it is read */
 static zval *view_read_slow(zend_object *o, zval *off, int type, zval *rv)
 {
-	buf_view *v = buf_view_from(o);
+	buf_view *v = buf_view_from(o), tmp;
+	const buf_view *h;
 
-	if (v->ndim == 1 && !buf_view_check_access(v)) return NULL;
-	return fns[v->dt].rd[v->ndim == 1 && v->sbytes[0] == (int64_t)buf_dtypes[v->dt].size](o, off, type, rv);
+	if (v->ndim != 1) return fns[v->dt].rd[0](o, off, type, rv);
+	if (!(h = buf_view_host(v, false, &tmp))) return NULL;
+	return fns[v->dt].rd[v->sbytes[0] == (int64_t)buf_dtypes[v->dt].size]((zend_object *)&h->std, off, type, rv);
 }
 
 static void view_write_slow(zend_object *o, zval *off, zval *val)
 {
-	buf_view *v = buf_view_from(o);
+	buf_view *v = buf_view_from(o), tmp;
+	const buf_view *h;
 
-	if (v->ndim == 1 && !buf_view_check_access(v)) return;
-	fns[v->dt].wr[v->ndim == 1 && v->sbytes[0] == (int64_t)buf_dtypes[v->dt].size](o, off, val);
+	if (v->ndim != 1) { fns[v->dt].wr[0](o, off, val); return; }
+	if (!(h = buf_view_host(v, true, &tmp))) return;
+	fns[v->dt].wr[v->sbytes[0] == (int64_t)buf_dtypes[v->dt].size]((zend_object *)&h->std, off, val);
 }
 
 static int view_has_dimension(zend_object *o, zval *off, int check_empty)
@@ -538,8 +558,13 @@ static int view_has_dimension(zend_object *o, zval *off, int check_empty)
 	ZVAL_DEREF(off);
 	if (Z_TYPE_P(off) != IS_LONG || (zend_ulong)Z_LVAL_P(off) >= (zend_ulong)v->shape[0]) return 0;
 	if (!check_empty || v->ndim > 1) return 1;
-	if (v->slow && !buf_view_check_access(v)) return 0;
-	fns[v->dt].peek(v, Z_LVAL_P(off), &tmp);
+	{
+		buf_view sh;
+		const buf_view *h = v->slow ? buf_view_host(v, false, &sh) : v;
+
+		if (!h) return 0;
+		fns[v->dt].peek(h, Z_LVAL_P(off), &tmp);
+	}
 	r = zend_is_true(&tmp);
 	zval_ptr_dtor(&tmp);
 	return r;
@@ -1012,8 +1037,14 @@ static HashTable *view_props_array(zend_object *o, bool debug)
 			zend_hash_str_add_new(ht, "device", 6, &z);
 			ZVAL_BOOL(&z, v->writable);
 			zend_hash_str_add_new(ht, "writable", 8, &z);
-			if (!b->host) {
+			if (!b->host && !b->hc) {   /* (no download for var_dump(); a host copy made already is shown) */
 				ZVAL_STRING(&z, "(not host-accessible)");
+			} else if (!b->host) {
+				buf_view sh = *v;
+
+				sh.data = b->hc + (v->data - b->base);
+				if (view_elements(v) > 1000) ZVAL_STR(&z, zend_strpprintf(0, "(%" PRId64 " elements)", view_elements(v)));
+				else view_data_zval(&sh, &z);
 			} else if (b->pending) {
 				ZVAL_STRING(&z, "(pending)");
 			} else if (view_elements(v) > 1000) {
@@ -1335,15 +1366,15 @@ PHP_METHOD(Buffers_Tensor, toArray)
 	buf_view *v = VIEW;
 	buf_buffer *b = buf_buffer_from(v->buf);
 
+	buf_view sh;
+	const buf_view *h;
+
 	ZEND_PARSE_PARAMETERS_NONE();
-	if (!b->host) {
-		view_not_accessible(b);
+	(void)b;
+	if (!(h = buf_view_host(v, false, &sh))) {
 		RETURN_THROWS();
 	}
-	if (buf_buffer_make_ready(b) == FAILURE) {
-		RETURN_THROWS();
-	}
-	view_data_zval(v, return_value);
+	view_data_zval(h, return_value);
 }
 
 PHP_METHOD(Buffers_Tensor, jsonSerialize)
@@ -1418,10 +1449,13 @@ static ZEND_NAMED_FUNCTION(hook_value_get)
 		value_needs_0d();
 		RETURN_THROWS();
 	}
-	if (v->slow && !buf_view_check_access(v)) {
-		RETURN_THROWS();
+	{
+		buf_view sh;
+		const buf_view *h = v->slow ? buf_view_host(v, false, &sh) : v;
+
+		if (!h) RETURN_THROWS();
+		fns[v->dt].leaf(h->data, 0, return_value);
 	}
-	fns[v->dt].leaf(v->data, 0, return_value);
 }
 
 static ZEND_NAMED_FUNCTION(hook_value_set)
@@ -1440,11 +1474,12 @@ static ZEND_NAMED_FUNCTION(hook_value_set)
 		zend_throw_error(NULL, "Cannot write to a read-only Tensor");
 		RETURN_THROWS();
 	}
-	if (v->slow && !buf_view_check_access(v)) {
-		RETURN_THROWS();
-	}
+	buf_view sh;
+	const buf_view *h = v->slow ? buf_view_host(v, true, &sh) : v;
+
+	if (!h) RETURN_THROWS();
 	ZVAL_DEREF(val);
-	if (!fns[v->dt].poke(v, val)) {
+	if (!fns[v->dt].poke(h, val)) {
 		zend_type_error("Cannot write %s to a Tensor of dtype %s", zend_zval_type_name(val), buf_dtypes[v->dt].name);
 		RETURN_THROWS();
 	}
@@ -1791,16 +1826,17 @@ PHP_METHOD(Buffers_Tensor, unsqueeze)
 PHP_METHOD(Buffers_Tensor, copy)
 {
 	zend_object *into = NULL;
-	buf_view *v = VIEW, *w;
+	const buf_view *v, *w;
+	buf_view vsh, wsh;
 	zend_object *tmp = NULL;
 	const buf_view *src;
-	bool packed = buf_dtypes[v->dt].size == 0;
+	bool packed = buf_dtypes[VIEW->dt].size == 0;
 
 	ZEND_PARSE_PARAMETERS_START(0, 1)
 		Z_PARAM_OPTIONAL
 		Z_PARAM_OBJ_OF_CLASS_OR_NULL(into, buf_ce_tensor)
 	ZEND_PARSE_PARAMETERS_END();
-	if (!buf_view_check_access(v)) RETURN_THROWS();
+	if (!(v = buf_view_host(VIEW, false, &vsh))) RETURN_THROWS();   /* (API 4: a device tensor through its host copy) */
 	if (!into) {
 		zend_object *res = buf_view_copy_host(v, v->data);
 
@@ -1816,7 +1852,7 @@ PHP_METHOD(Buffers_Tensor, copy)
 		zend_throw_error(NULL, "Cannot write to a read-only Tensor");
 		RETURN_THROWS();
 	}
-	if (!buf_view_check_access(w)) RETURN_THROWS();
+	if (!(w = buf_view_host(w, true, &wsh))) RETURN_THROWS();
 	src = v;
 	if (w->buf == v->buf) {   /* the same memory: read everything before writing anything */
 		tmp = buf_view_copy_host(v, v->data);

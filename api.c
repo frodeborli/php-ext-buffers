@@ -74,6 +74,9 @@ zend_result buffers_buffer_get_info(zend_object *buffer, buffers_buffer_info *ou
 	out->device = b->device;
 	out->device_type = b->dev_type;
 	out->device_id = b->dev_id;
+	out->has_host_copy = b->hc != NULL;   /* (API 4) */
+	out->host_copy_dirty = b->hc_dirty;
+	out->host_copy = b->hc;
 	return SUCCESS;
 }
 

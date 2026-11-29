@@ -105,7 +105,7 @@ PHP_METHOD(Buffers_Tensor, fromGdImage)
 	zval *obj;
 	zend_object *into = NULL, *buf = NULL, *view = NULL;
 	gdImagePtr im;
-	buf_view *v;
+	buf_view *v, gsh;
 	int64_t sb0, sb1, sb2;
 	uint32_t pal[gdMaxColors];
 	bool fast, tc;
@@ -138,11 +138,12 @@ PHP_METHOD(Buffers_Tensor, fromGdImage)
 				im->sy, im->sx, buf_dtypes[v->dt].name, got);
 			RETURN_THROWS();
 		}
-		if (!buf_view_check_access(v)) RETURN_THROWS();
+		if (!buf_view_host(v, false, &gsh)) RETURN_THROWS();   /* (API 4: a device tensor through its host copy) */
 		if (!v->writable) {
 			zend_throw_error(NULL, "Cannot write to a read-only Tensor");
 			RETURN_THROWS();
 		}
+		v = (buf_view *)buf_view_host(v, true, &gsh);   /* (made above: now marked as written) */
 	} else {
 		buf = buf_buffer_new_host_uninit((uint64_t)im->sy * (uint64_t)im->sx * 4);   /* every byte is written below */
 		if (!buf) RETURN_THROWS();
@@ -199,7 +200,7 @@ PHP_METHOD(Buffers_Tensor, fromGdImage)
 
 PHP_METHOD(Buffers_Tensor, toGdImage)
 {
-	buf_view *v = buf_view_from(Z_OBJ_P(ZEND_THIS));
+	buf_view *v = buf_view_from(Z_OBJ_P(ZEND_THIS)), gsh;
 	zend_function *create;
 	zval params[2], img;
 	gdImagePtr im;
@@ -222,7 +223,7 @@ PHP_METHOD(Buffers_Tensor, toGdImage)
 		zend_throw_error(NULL, "Tensor::toGdImage(): the height and width must be between 1 and %d", INT_MAX);
 		RETURN_THROWS();
 	}
-	if (!gd_check() || !buf_view_check_access(v)) RETURN_THROWS();
+	if (!gd_check() || !(v = (buf_view *)buf_view_host(v, false, &gsh))) RETURN_THROWS();
 	sb0 = v->sbytes[0];
 	sb1 = v->sbytes[1];
 	sb2 = channels > 1 ? v->sbytes[2] : 0;

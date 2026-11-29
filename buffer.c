@@ -42,6 +42,9 @@ static void buffer_free(zend_object *o)
 	if (b->ready_dtor) {
 		b->ready_dtor(b->ready_ctx);
 	}
+	if (b->hc && b->hc_dtor) {
+		b->hc_dtor(b->hc);
+	}
 	if (b->deleter) {
 		b->deleter(b->deleter_ctx);
 	}
@@ -132,6 +135,88 @@ zend_result buf_buffer_make_ready(buf_buffer *b)
 	}
 	OBJ_RELEASE(&b->std);
 	return r;
+}
+
+/* ---- host access (API 4): host copies of buffers that are not host accessible ---------------------------------------------------- */
+
+#define MAX_HOST_ACCESS 16
+static struct { zend_class_entry *ce; buffers_host_copy_fn fn; } host_access[MAX_HOST_ACCESS];
+static int nhost_access;
+
+zend_result buffers_register_host_access(zend_class_entry *device_ce, buffers_host_copy_fn fn)
+{
+	if (!device_ce || !fn || nhost_access == MAX_HOST_ACCESS) {
+		return FAILURE;
+	}
+	for (int i = 0; i < nhost_access; i++) {
+		if (host_access[i].ce == device_ce) return FAILURE;
+	}
+	host_access[nhost_access].ce = device_ce;
+	host_access[nhost_access++].fn = fn;
+	return SUCCESS;
+}
+
+int buf_buffer_host_base(buf_buffer *b, bool write, uint8_t **base)
+{
+	buffers_host_copy_fn fn = NULL;
+	void *data = NULL;
+	void (*dtor)(void *) = NULL;
+
+	if (EXPECTED(b->host)) {
+		if (UNEXPECTED(b->pending) && buf_buffer_make_ready(b) == FAILURE) return -1;
+		*base = b->base;
+		return 1;
+	}
+	if (!b->hc) {
+		if (b->device) {
+			for (int i = 0; i < nhost_access && !fn; i++) {
+				if (instanceof_function(b->device->ce, host_access[i].ce)) fn = host_access[i].fn;
+			}
+		}
+		if (!fn) return 0;
+		if (UNEXPECTED(b->pending) && buf_buffer_make_ready(b) == FAILURE) return -1;
+		GC_ADDREF(&b->std);   /* (the function may suspend the fiber: the buffer stays alive) */
+		if (fn(&b->std, &data, &dtor) == FAILURE || EG(exception)) {
+			if (data && dtor) dtor(data);
+			if (!EG(exception)) zend_throw_error(NULL, "The host copy of the buffer could not be made");
+			OBJ_RELEASE(&b->std);
+			return -1;
+		}
+		if (b->hc) {   /* (another fiber made one meanwhile: that one stays) */
+			if (data && dtor) dtor(data);
+		} else {
+			b->hc = data ? data : (uint8_t *)"";   /* (an empty buffer: any non-NULL address) */
+			b->hc_dtor = data ? dtor : NULL;
+			b->hc_dirty = false;
+			b->hc_copies++;
+		}
+		OBJ_RELEASE(&b->std);
+	}
+	if (write) b->hc_dirty = true;
+	*base = b->hc;
+	return 1;
+}
+
+void buffers_buffer_invalidate_host_copy(zend_object *buffer)
+{
+	buf_buffer *b;
+
+	if (!buffers_is_buffer(buffer)) return;
+	b = buf_buffer_from(buffer);
+	if (b->hc && b->hc_dtor) b->hc_dtor(b->hc);
+	b->hc = NULL;
+	b->hc_dtor = NULL;
+	b->hc_dirty = false;
+}
+
+void buffers_buffer_host_copy_uploaded(zend_object *buffer)
+{
+	if (buffers_is_buffer(buffer)) buf_buffer_from(buffer)->hc_dirty = false;
+}
+
+uint64_t buffers_buffer_host_copies(zend_object *buffer)
+{
+	return buffers_is_buffer(buffer) ? buf_buffer_from(buffer)->hc_copies : 0;
 }
 
 /* is the buffer on this device? (the same object, or the same DLPack device type and id) */
@@ -549,8 +634,9 @@ PHP_METHOD(Buffers_Buffer, flush)
 static bool stream_range(buf_buffer *b, zend_long offset, bool length_null, zend_long length, bool need_writable, uint8_t **p, size_t *n)
 {
 	uint64_t avail;
+	uint8_t *base = b->base;
 
-	if (!b->host) {
+	if (!b->host && b->dev_type == BUF_DEV_FILE) {   /* (an unmapped file: no host copy) */
 		zend_string *name = buf_device_name(b->dev_type, b->dev_id);
 
 		zend_throw_error(NULL, "Cannot access the bytes of a buffer on device %s: its memory is not host accessible; transfer to the host first with Tensor::to()", ZSTR_VAL(name));
@@ -570,11 +656,18 @@ static bool stream_range(buf_buffer *b, zend_long offset, bool length_null, zend
 		zend_argument_value_error(3, "must be between 0 and the bytes left after the offset (%" PRIu64 ")", avail);
 		return false;
 	}
-	if (buf_buffer_make_ready(b) == FAILURE) {
+	switch (buf_buffer_host_base(b, need_writable, &base)) {   /* (API 4: a device buffer's host copy) */
+	case -1: return false;
+	case 0: {
+		zend_string *name = buf_device_name(b->dev_type, b->dev_id);
+
+		zend_throw_error(NULL, "Cannot access the bytes of a buffer on device %s: its memory is not host accessible; transfer to the host first with Tensor::to()", ZSTR_VAL(name));
+		zend_string_release(name);
 		return false;
 	}
+	}
 	*n = (size_t)(length_null ? avail : (uint64_t)length);
-	*p = b->base + offset;
+	*p = base + offset;
 	return true;
 }
 
@@ -648,22 +741,24 @@ PHP_METHOD(Buffers_Buffer, toString)
 {
 	buf_buffer *b = BUF;
 
+	uint8_t *base;
+
 	ZEND_PARSE_PARAMETERS_NONE();
-	if (!b->host) {
+	if (b->len > ZEND_LONG_MAX) {
+		zend_throw_error(NULL, "The buffer is too large for a string");
+		RETURN_THROWS();
+	}
+	switch (b->dev_type == BUF_DEV_FILE && !b->host ? 0 : buf_buffer_host_base(b, false, &base)) {   /* (API 4: a device buffer's host copy) */
+	case -1: RETURN_THROWS();
+	case 0: {
 		zend_string *n = buf_device_name(b->dev_type, b->dev_id);
 
 		zend_throw_error(NULL, "Cannot read the bytes of a buffer on device %s: its memory is not host accessible; transfer to the host first with Tensor::to()", ZSTR_VAL(n));
 		zend_string_release(n);
 		RETURN_THROWS();
 	}
-	if (UNEXPECTED(b->pending) && buf_buffer_make_ready(b) == FAILURE) {
-		RETURN_THROWS();
 	}
-	if (b->len > ZEND_LONG_MAX) {
-		zend_throw_error(NULL, "The buffer is too large for a string");
-		RETURN_THROWS();
-	}
-	RETURN_STRINGL((const char *)b->base, (size_t)b->len);
+	RETURN_STRINGL((const char *)base, (size_t)b->len);
 }
 
 PHP_METHOD(Buffers_Buffer, isWritable) { ZEND_PARSE_PARAMETERS_NONE(); RETURN_BOOL(BUF->writable); }

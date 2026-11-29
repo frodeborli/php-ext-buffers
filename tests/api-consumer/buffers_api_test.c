@@ -14,7 +14,7 @@
 
 /* ---- counters ----------------------------------------------------------------------------- */
 
-static zend_long tensors_made, tensors_deleted, made, deleted, ctx_freed, ready_calls, owners_made, owners_freed, pending_made, transfers, backend_asks, backend_runs;
+static zend_long tensors_made, tensors_deleted, made, deleted, ctx_freed, ready_calls, owners_made, owners_freed, pending_made, transfers, backend_asks, backend_runs, host_copies_made;
 
 /* ---- a buffer over malloc'd memory with a counting deleter ------------------------------------ */
 
@@ -214,6 +214,7 @@ PHP_FUNCTION(bat_counts)
 	add_assoc_long(return_value, "owners_freed", owners_freed);
 	add_assoc_long(return_value, "backend_asks", backend_asks);
 	add_assoc_long(return_value, "backend_runs", backend_runs);
+	add_assoc_long(return_value, "host_copies", host_copies_made);
 }
 
 static void list_i64(zval *arr, const char *key, const int64_t *v, int n)
@@ -629,6 +630,160 @@ static zend_object *bat_transfer(zend_object *view, zend_object *device)
 	res = buffers_tensor_create(buf, vi.dtype, vi.ndim, vi.shape, vi.strides, vi.byte_offset);
 	OBJ_RELEASE(buf);
 	return res;
+}
+
+/* ---- host access (API 4): BatHostDevice, a device whose buffers PHP reads through a host copy ------------------------------------
+ * bat_host_buffer(int $length): device memory (malloc'd, not host accessible) whose byte i is i & 0xff. The host-access function
+ * copies it ("downloads"), counted in bat_counts()['host_copies']; bat_host_hook(?callable $before, bool $fail = false) sets a
+ * callable it calls first (a test suspends a fiber there) and whether it fails. bat_device_poke()/bat_device_peek() write and read the
+ * device memory as the owning extension does; bat_host_state() is what buffers_buffer_get_info() and buffers_buffer_host_copies() say;
+ * bat_upload() writes a dirty host copy into the device memory, as an owner does before it uses it. */
+
+static zend_class_entry *ce_hdevice;
+
+static zval hc_before;
+static bool hc_fail;
+
+static ZEND_NAMED_FUNCTION(hdevice_get_name) { ZEND_PARSE_PARAMETERS_NONE(); RETURN_STRING("bathost:0"); }
+static ZEND_NAMED_FUNCTION(hdevice_get_id) { ZEND_PARSE_PARAMETERS_NONE(); RETURN_LONG(0); }
+
+static zend_result bat_host_copy(zend_object *buffer, void **data, void (**dtor)(void *))
+{
+	buffers_buffer_info bi;
+
+	if (Z_TYPE(hc_before) != IS_UNDEF) {
+		zval rv;
+
+		if (call_user_function(NULL, NULL, &hc_before, &rv, 0, NULL) == FAILURE) return FAILURE;
+		zval_ptr_dtor(&rv);
+		if (EG(exception)) return FAILURE;
+	}
+	if (hc_fail) {
+		zend_throw_error(NULL, "bat: the download failed");
+		return FAILURE;
+	}
+	memset(&bi, 0, sizeof bi);
+	if (buffers_buffer_get_info(buffer, &bi) == FAILURE) return FAILURE;
+	*data = malloc(bi.length ? bi.length : 1);
+	memcpy(*data, bi.base, bi.length);
+	*dtor = free;
+	host_copies_made++;
+	return SUCCESS;
+}
+
+PHP_FUNCTION(bat_host_buffer)
+{
+	zend_long len;
+	zval dev;
+	uint8_t *mem;
+	zend_object *b;
+
+	ZEND_PARSE_PARAMETERS_START(1, 1)
+		Z_PARAM_LONG(len)
+	ZEND_PARSE_PARAMETERS_END();
+	mem = malloc(len ? len : 1);
+	for (zend_long i = 0; i < len; i++) mem[i] = (uint8_t)i;
+	object_init_ex(&dev, ce_hdevice);
+	b = buffers_buffer_create_foreign(mem, (size_t)len, true, Z_OBJ(dev), counting_deleter, mem);
+	zval_ptr_dtor(&dev);
+	if (!b) {
+		free(mem);
+		RETURN_THROWS();
+	}
+	made++;
+	RETURN_OBJ(b);
+}
+
+PHP_FUNCTION(bat_host_hook)
+{
+	zval *before = NULL;
+	bool fail = false;
+
+	ZEND_PARSE_PARAMETERS_START(1, 2)
+		Z_PARAM_ZVAL(before)
+		Z_PARAM_OPTIONAL
+		Z_PARAM_BOOL(fail)
+	ZEND_PARSE_PARAMETERS_END();
+	zval_ptr_dtor(&hc_before);
+	ZVAL_UNDEF(&hc_before);
+	if (Z_TYPE_P(before) != IS_NULL) ZVAL_COPY(&hc_before, before);
+	hc_fail = fail;
+}
+
+static buffers_buffer_info *device_mem(zend_object *b, buffers_buffer_info *bi)
+{
+	memset(bi, 0, sizeof *bi);
+	return buffers_buffer_get_info(b, bi) == SUCCESS ? bi : NULL;
+}
+
+PHP_FUNCTION(bat_device_poke)
+{
+	zend_object *b;
+	zend_long off, val;
+	buffers_buffer_info bi;
+
+	ZEND_PARSE_PARAMETERS_START(3, 3)
+		Z_PARAM_OBJ(b)
+		Z_PARAM_LONG(off)
+		Z_PARAM_LONG(val)
+	ZEND_PARSE_PARAMETERS_END();
+	if (!device_mem(b, &bi)) RETURN_THROWS();
+	bi.base[off] = (uint8_t)val;
+	buffers_buffer_invalidate_host_copy(b);   /* a device write: the host copy is stale */
+}
+
+PHP_FUNCTION(bat_device_peek)
+{
+	zend_object *b;
+	zend_long off;
+	buffers_buffer_info bi;
+
+	ZEND_PARSE_PARAMETERS_START(2, 2)
+		Z_PARAM_OBJ(b)
+		Z_PARAM_LONG(off)
+	ZEND_PARSE_PARAMETERS_END();
+	if (!device_mem(b, &bi)) RETURN_THROWS();
+	RETURN_LONG(bi.base[off]);
+}
+
+PHP_FUNCTION(bat_host_state)
+{
+	zend_object *b;
+	buffers_buffer_info bi;
+
+	ZEND_PARSE_PARAMETERS_START(1, 1)
+		Z_PARAM_OBJ(b)
+	ZEND_PARSE_PARAMETERS_END();
+	if (!device_mem(b, &bi)) RETURN_THROWS();
+	array_init(return_value);
+	add_assoc_bool(return_value, "has_host_copy", bi.has_host_copy);
+	add_assoc_bool(return_value, "dirty", bi.host_copy_dirty);
+	add_assoc_long(return_value, "copies", (zend_long)buffers_buffer_host_copies(b));
+}
+
+PHP_FUNCTION(bat_upload)
+{
+	zend_object *b;
+	buffers_buffer_info bi;
+
+	ZEND_PARSE_PARAMETERS_START(1, 1)
+		Z_PARAM_OBJ(b)
+	ZEND_PARSE_PARAMETERS_END();
+	if (!device_mem(b, &bi)) RETURN_THROWS();
+	if (!bi.has_host_copy || !bi.host_copy_dirty) RETURN_FALSE;
+	memcpy(bi.base, bi.host_copy, bi.length);
+	buffers_buffer_host_copy_uploaded(b);
+	RETURN_TRUE;
+}
+
+PHP_FUNCTION(bat_invalidate)
+{
+	zend_object *b;
+
+	ZEND_PARSE_PARAMETERS_START(1, 1)
+		Z_PARAM_OBJ(b)
+	ZEND_PARSE_PARAMETERS_END();
+	buffers_buffer_invalidate_host_copy(b);
 }
 
 /* ---- a producer of foreign DLPack tensors ----------------------------------------------------------
@@ -1122,7 +1277,28 @@ ZEND_BEGIN_ARG_INFO_EX(ai_bat_convert, 0, 0, 4)
 	ZEND_ARG_INFO(0, a5)
 ZEND_END_ARG_INFO()
 
+ZEND_BEGIN_ARG_INFO_EX(ai_bat_1, 0, 0, 1)
+	ZEND_ARG_INFO(0, a0)
+	ZEND_ARG_INFO(0, a1)
+ZEND_END_ARG_INFO()
+ZEND_BEGIN_ARG_INFO_EX(ai_bat_2, 0, 0, 2)
+	ZEND_ARG_INFO(0, a0)
+	ZEND_ARG_INFO(0, a1)
+ZEND_END_ARG_INFO()
+ZEND_BEGIN_ARG_INFO_EX(ai_bat_3, 0, 0, 3)
+	ZEND_ARG_INFO(0, a0)
+	ZEND_ARG_INFO(0, a1)
+	ZEND_ARG_INFO(0, a2)
+ZEND_END_ARG_INFO()
+
 static const zend_function_entry functions[] = {
+	PHP_FE(bat_host_buffer, ai_bat_1)
+	PHP_FE(bat_host_hook, ai_bat_1)
+	PHP_FE(bat_device_poke, ai_bat_3)
+	PHP_FE(bat_device_peek, ai_bat_2)
+	PHP_FE(bat_host_state, ai_bat_1)
+	PHP_FE(bat_upload, ai_bat_1)
+	PHP_FE(bat_invalidate, ai_bat_1)
 	PHP_FE(bat_import, ai_bat_import)
 	PHP_FE(bat_dtype_promote, ai_bat_dtype_promote)
 	PHP_FE(bat_make_buffer, ai_bat_make_buffer)
@@ -1216,6 +1392,23 @@ static PHP_MINIT_FUNCTION(buffers_api_test)
 		|| buffers_register_backend(&bat_backend) == FAILURE) {
 		return FAILURE;
 	}
+
+	INIT_CLASS_ENTRY(ce, "BatHostDevice", NULL);
+	ce_hdevice = zend_register_internal_class_ex(&ce, NULL);
+	ce_hdevice->ce_flags |= ZEND_ACC_FINAL | ZEND_ACC_NO_DYNAMIC_PROPERTIES | ZEND_ACC_NOT_SERIALIZABLE;
+	buffers_implement_device(ce_hdevice, hdevice_get_name, hdevice_get_id, device_get_host);
+	if (buffers_register_host_access(ce_hdevice, bat_host_copy) == FAILURE
+		|| buffers_register_host_access(ce_hdevice, bat_host_copy) == SUCCESS) {   /* (a second registration fails) */
+		return FAILURE;
+	}
+	return SUCCESS;
+}
+
+static PHP_RSHUTDOWN_FUNCTION(buffers_api_test)
+{
+	zval_ptr_dtor(&hc_before);
+	ZVAL_UNDEF(&hc_before);
+	hc_fail = false;
 	return SUCCESS;
 }
 
@@ -1233,7 +1426,7 @@ static const zend_module_dep deps[] = {
 
 zend_module_entry buffers_api_test_module_entry = {
 	STANDARD_MODULE_HEADER_EX, NULL, deps,
-	"buffers_api_test", functions, PHP_MINIT(buffers_api_test), NULL, PHP_RINIT(buffers_api_test), NULL, PHP_MINFO(buffers_api_test),
+	"buffers_api_test", functions, PHP_MINIT(buffers_api_test), NULL, PHP_RINIT(buffers_api_test), PHP_RSHUTDOWN(buffers_api_test), PHP_MINFO(buffers_api_test),
 	"0.1.0", STANDARD_MODULE_PROPERTIES
 };
 
